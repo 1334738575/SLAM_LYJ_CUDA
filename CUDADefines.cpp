@@ -45,6 +45,11 @@ namespace CUDA_LYJ
 		cudaFree(ctrPixelsDev_);
 		cudaFree(depthDev_);
 		cudaFree(dIdsDev_);
+		cudaFree(fIdsDev_);
+		cudaFree(fNormalZDev_);
+		cudaFree(faceIdsDev_);
+		cudaFree(pointIdsDev_);
+		cudaFree(pointMaskDev_);
 		cudaFree(isPVisibleDev_);
 		cudaFree(isFVisibleDev_);
 	}
@@ -55,16 +60,15 @@ namespace CUDA_LYJ
 		w_ = _w;
 		h_ = _h;
 
-		dIds_.resize(w_ * h_);
-		for (auto& did : dIds_)
-		{
-			did.depth = FLT_MAX;
-			did.fid = UINT_MAX;
-		}
 		cudaMalloc((void**)&pixelsDev_, PSize_ * 3 * sizeof(float));
 		cudaMalloc((void**)&ctrPixelsDev_, fSize_ * 3 * sizeof(float));
 		cudaMalloc((void**)&depthDev_, w_ * h_ * sizeof(float));
 		cudaMalloc((void**)&dIdsDev_, w_ * h_ * sizeof(unsigned long long));
+		cudaMalloc((void**)&fIdsDev_, w_ * h_ * sizeof(unsigned int));
+		cudaMalloc((void**)&fNormalZDev_, fSize_ * sizeof(float));
+		cudaMalloc((void**)&faceIdsDev_, fSize_ * sizeof(unsigned int));
+		cudaMalloc((void**)&pointIdsDev_, PSize_ * sizeof(unsigned int));
+		cudaMalloc((void**)&pointMaskDev_, PSize_ * sizeof(char));
 		cudaMalloc((void**)&isPVisibleDev_, PSize_ * sizeof(char));
 		cudaMalloc((void**)&isFVisibleDev_, fSize_ * sizeof(char));
 	}

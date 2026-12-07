@@ -44,9 +44,13 @@ namespace CUDA_LYJ
 
 		float* depthDev_ = nullptr;
 		unsigned long long* dIdsDev_;
+		unsigned int* fIdsDev_ = nullptr;	// device-side face-id image (no host unpack)
+		float* fNormalZDev_ = nullptr;		// camera-space normal z, one per face
+		unsigned int* faceIdsDev_ = nullptr;	// reused subset buffers (no per-call cudaMalloc)
+		unsigned int* pointIdsDev_ = nullptr;
+		char* pointMaskDev_ = nullptr;
 		char* isPVisibleDev_;
 		char* isFVisibleDev_;
-		std::vector<DepthID2> dIds_;
 
 		void init(unsigned int _PSize, unsigned int _fSize, int _w, int _h);
 	};

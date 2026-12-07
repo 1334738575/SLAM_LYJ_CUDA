@@ -179,31 +179,16 @@ namespace CUDA_LYJ
 		testCameraCU<<<grid, block>>>(_p3ds, _p2ds, _vn, _w, _h, _cam.paramsDev_, _cam.cameraModel_, step);
 	}
 
-	////union 64 bit
-	union DepthID
+	// ---------------------------------------------------------------------
+	// depth buffer: 64-bit "min" key, high word = ordered float depth bits,
+	// low word = face id. For depth > 0 the IEEE bit pattern is monotonic, so a
+	// single atomicMin keeps the closest surface (ties -> smaller face id)
+	// instead of the previous compare-and-swap retry loop.
+	// Empty slots are 0xFFFFFFFF_FFFFFFFF (cudaMemset 0xFF).
+	// ---------------------------------------------------------------------
+	__device__ __forceinline__ unsigned long long makeDepthKey(float _depth, unsigned int _fid)
 	{
-		struct
-		{
-			float depth;
-			unsigned int fid;
-		};
-		unsigned long long data;
-	};
-	__device__ void atomicUpdateDepthID(unsigned long long *addr, float new_depth, unsigned int new_fid)
-	{
-		union DepthID expected, desired;
-		desired.depth = new_depth;
-		desired.fid = new_fid;
-
-		unsigned long long *addr_uint64 = (unsigned long long *)addr;
-		unsigned long long expected_uint64 = *addr_uint64;
-		do
-		{
-			expected.data = expected_uint64;
-			if (desired.depth >= expected.depth)
-				break;
-			expected_uint64 = atomicCAS(addr_uint64, expected_uint64, desired.data);
-		} while (expected_uint64 != expected.data);
+		return ((unsigned long long)__float_as_uint(_depth) << 32) | (unsigned long long)_fid;
 	}
 	__device__ bool checkDepth(const float &_minD, const float &_maxD, const float &_d)
 	{
@@ -211,137 +196,216 @@ namespace CUDA_LYJ
 			return true;
 		return false;
 	}
-	__global__ void testDepthAndFidCU(float *_T, float3 *_p2ds, uint3 *_faces, float3 *_fNormals, char *_isFVisible, unsigned int _fn, int _w, int _h, float _minD, float _maxD, unsigned long long *_dIds, float *_cam, unsigned int _cameraModel, unsigned int *_faceIds, unsigned int _projectFn, char *_pointMask, unsigned int _step)
+
+	/// camera parameters kept in registers: the per-pixel loop writes through a
+	/// raw pointer, so reloading _cam[...] on every pixel cannot be hoisted
+	/// unless the values live in registers.
+	struct CamRegs
 	{
-		unsigned int idx = (threadIdx.x + blockDim.x * blockIdx.x) * _step;
-		// if (idx == 0)
-		// return;
-		if (idx >= _projectFn)
-			return;
-		int maxu, minu, maxv, minv;
-		int bord = 1;
-		float d;
-		float2 AB, BC, CA, AP, BP, CP;
-		int loc;
-		float3 p;
-		float3 fNormal;
-		float normalDotRay;
-		float depth;
-		for (unsigned int i = idx; i < idx + _step; ++i)
+		float fx, fy, cx, cy;
+		float k1, k2, k3, k4;
+		unsigned int model;
+	};
+
+	__device__ __forceinline__ void loadCam(const float *_cam, unsigned int _model, CamRegs &_c)
+	{
+		_c.fx = _cam[0];
+		_c.fy = _cam[1];
+		_c.cx = _cam[2];
+		_c.cy = _cam[3];
+		_c.model = _model;
+		_c.k1 = _c.k2 = _c.k3 = _c.k4 = 0.f;
+		if (_model != 0u)
 		{
-			if (i >= _projectFn)
+			_c.k1 = _cam[4];
+			_c.k2 = _cam[5];
+			_c.k3 = _cam[6];
+			_c.k4 = _cam[7];
+		}
+	}
+
+	/// same iteration as unprojectCameraPixel(), but on register-cached params
+	__device__ __forceinline__ void unprojectRayRegs(const CamRegs &_c, float _u, float _v, float &_rx, float &_ry)
+	{
+		const float xd = (_u - _c.cx) / _c.fx;
+		const float yd = (_v - _c.cy) / _c.fy;
+		if (_c.model == 0u)
+		{
+			_rx = xd;
+			_ry = yd;
+			return;
+		}
+		const float r = sqrtf(xd * xd + yd * yd);
+		_rx = xd;
+		_ry = yd;
+		if (r < 1e-12f)
+			return;
+		float th = fminf(r, 1.57079632679f);
+		for (int i = 0; i < 8; ++i)
+		{
+			const float t2 = th * th;
+			const float t4 = t2 * t2;
+			const float t6 = t4 * t2;
+			const float t8 = t4 * t4;
+			const float value = th * (1.0f + _c.k1 * t2 + _c.k2 * t4 + _c.k3 * t6 + _c.k4 * t8) - r;
+			const float derivative = 1.0f + 3.0f * _c.k1 * t2 + 5.0f * _c.k2 * t4 +
+				7.0f * _c.k3 * t6 + 9.0f * _c.k4 * t8;
+			if (fabsf(derivative) < 1e-8f)
 				break;
-			unsigned int fi = _faceIds == nullptr ? i : _faceIds[i];
+			th = fminf(fmaxf(th - value / derivative, 0.0f), 1.57079632679f);
+		}
+		const float scale = tanf(th) / r;
+		_rx = xd * scale;
+		_ry = yd * scale;
+	}
+
+	__global__ void __launch_bounds__(256) testDepthAndFidCU(const float *__restrict__ _T,
+		const float3 *__restrict__ _p2ds, const uint3 *__restrict__ _faces, const float3 *__restrict__ _fNormals,
+		char *__restrict__ _isFVisible, float *__restrict__ _fNormalZ, unsigned int _fn, int _w, int _h,
+		float _minD, float _maxD, unsigned long long *__restrict__ _dIds, const float *_cam,
+		unsigned int _cameraModel, const unsigned int *__restrict__ _faceIds, unsigned int _projectFn,
+		const char *__restrict__ _pointMask)
+	{
+		float T[12];
+#pragma unroll
+		for (int i = 0; i < 12; ++i)
+			T[i] = _T[i];
+
+		CamRegs cam;
+		loadCam(_cam, _cameraModel, cam);
+		const float ifx = 1.0f / cam.fx;
+		const float ify = 1.0f / cam.fy;
+
+		for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < _projectFn; i += gridDim.x * blockDim.x)
+		{
+			const unsigned int fi = (_faceIds != nullptr) ? _faceIds[i] : i;
 			if (fi >= _fn)
 				continue;
-			if (_pointMask != nullptr && (_pointMask[_faces[fi].x] == 0 || _pointMask[_faces[fi].y] == 0 || _pointMask[_faces[fi].z] == 0))
+			const uint3 face = _faces[fi];
+			if (_pointMask != nullptr && (_pointMask[face.x] == 0 || _pointMask[face.y] == 0 || _pointMask[face.z] == 0))
 				continue;
-			if (!checkDepth(_minD, _maxD, _p2ds[_faces[fi].x].z) && !checkDepth(_minD, _maxD, _p2ds[_faces[fi].y].z) && !checkDepth(_minD, _maxD, _p2ds[_faces[fi].z].z))
-				continue;
-			if (_p2ds[_faces[fi].x].z <= 0 || _p2ds[_faces[fi].y].z <= 0 || _p2ds[_faces[fi].z].z <= 0)
-				continue;
-			maxu = _p2ds[_faces[fi].x].x;
-			minu = _p2ds[_faces[fi].x].x;
-			maxv = _p2ds[_faces[fi].x].y;
-			minv = _p2ds[_faces[fi].x].y;
-			if (maxu < _p2ds[_faces[fi].y].x)
-				maxu = _p2ds[_faces[fi].y].x;
-			else if (minu > _p2ds[_faces[fi].y].x)
-				minu = _p2ds[_faces[fi].y].x;
-			if (maxv < _p2ds[_faces[fi].y].y)
-				maxv = _p2ds[_faces[fi].y].y;
-			else if (minv > _p2ds[_faces[fi].y].y)
-				minv = _p2ds[_faces[fi].y].y;
-			if (maxu < _p2ds[_faces[fi].z].x)
-				maxu = _p2ds[_faces[fi].z].x;
-			else if (minu > _p2ds[_faces[fi].z].x)
-				minu = _p2ds[_faces[fi].z].x;
-			if (maxv < _p2ds[_faces[fi].z].y)
-				maxv = _p2ds[_faces[fi].z].y;
-			else if (minv > _p2ds[_faces[fi].z].y)
-				minv = _p2ds[_faces[fi].z].y;
-			// printf("%f %f\n", _p2ds[_faces[fi].x].x, _p2ds[_faces[fi].x].y);
-			// printf("%f %f\n", _p2ds[_faces[fi].y].x, _p2ds[_faces[fi].y].y);
-			// printf("%f %f\n", _p2ds[_faces[fi].z].x, _p2ds[_faces[fi].z].y);
 
+			const float3 a = _p2ds[face.x];
+			const float3 b = _p2ds[face.y];
+			const float3 c = _p2ds[face.z];
+			if (a.z <= 0 || b.z <= 0 || c.z <= 0)
+				continue;
+			if (!checkDepth(_minD, _maxD, a.z) && !checkDepth(_minD, _maxD, b.z) && !checkDepth(_minD, _maxD, c.z))
+				continue;
+
+			int minu = (int)fminf(a.x, fminf(b.x, c.x)) - 1;
+			int maxu = (int)fmaxf(a.x, fmaxf(b.x, c.x)) + 1;
+			int minv = (int)fminf(a.y, fminf(b.y, c.y)) - 1;
+			int maxv = (int)fmaxf(a.y, fmaxf(b.y, c.y)) + 1;
 			if (minu >= _w || maxu < 0 || minv >= _h || maxv < 0)
 				continue;
+			minu = max(minu, 0);
+			minv = max(minv, 0);
+			maxu = min(maxu, _w - 1);
+			maxv = min(maxv, _h - 1);
 
+			const float3 n = transformNormal(T, _fNormals[fi]);
+			_fNormalZ[fi] = n.z; // reused by dIds2DepthAndFids, avoids a per-pixel transform
 			_isFVisible[fi] = 1;
-			fNormal = transformNormal(_T, _fNormals[fi]);
-			imageToPoint(_cam, _cameraModel, _p2ds[_faces[fi].x].x, _p2ds[_faces[fi].x].y, p);
-			p.x *= _p2ds[_faces[fi].x].z;
-			p.y *= _p2ds[_faces[fi].x].z;
-			p.z = _p2ds[_faces[fi].x].z;
-			d = -1 * dot3(fNormal, p); // TODO
-			// printf("%f %f %f %f\n", _fNormals[fi].x, _fNormals[fi].y, _fNormals[fi].z, d);
 
-			AB.x = _p2ds[_faces[fi].y].x - _p2ds[_faces[fi].x].x;
-			AB.y = _p2ds[_faces[fi].y].y - _p2ds[_faces[fi].x].y;
-			BC.x = _p2ds[_faces[fi].z].x - _p2ds[_faces[fi].y].x;
-			BC.y = _p2ds[_faces[fi].z].y - _p2ds[_faces[fi].y].y;
-			CA.x = _p2ds[_faces[fi].x].x - _p2ds[_faces[fi].z].x;
-			CA.y = _p2ds[_faces[fi].x].y - _p2ds[_faces[fi].z].y;
+			// plane offset from vertex a, exactly as before:
+			// p = unproject(a.xy) * a.z; d = dot(n, p)
+			float rax, ray;
+			unprojectRayRegs(cam, a.x, a.y, rax, ray);
+			const float d = n.x * (rax * a.z) + n.y * (ray * a.z) + n.z * a.z;
 
-			minu = minu - bord > 0 ? minu - bord : 0;
-			maxu = maxu + bord < _w ? maxu + bord : _w - 1;
-			minv = minv - bord > 0 ? minv - bord : 0;
-			maxv = maxv + bord < _h ? maxv + bord : _h - 1;
-			// printf("%u %d %d %d %d\n", fi, minu, maxu, minv, maxv);
+			// edge functions: 3 adds per pixel instead of 6 cross products
+			const float e0x = b.x - a.x, e0y = b.y - a.y;
+			const float e1x = c.x - b.x, e1y = c.y - b.y;
+			const float e2x = a.x - c.x, e2y = a.y - c.y;
 
-			for (int v = minv; v <= maxv; ++v)
+			if (_cameraModel == 0u)
 			{
-				for (int u = minu; u <= maxu; ++u)
+				// n . ray(u,v) is affine in (u,v) for a pinhole camera
+				const float den0 = n.x * ifx;
+				const float den1 = n.y * ify;
+				const float denC = n.z - n.x * cam.cx * ifx - n.y * cam.cy * ify;
+				for (int v = minv; v <= maxv; ++v)
 				{
-					if (u >= _w || u < 0 || v >= _h || v < 0)
-						continue;
-					loc = v * _w + u;
-
-					AP.x = u - _p2ds[_faces[fi].x].x;
-					AP.y = v - _p2ds[_faces[fi].x].y;
-					BP.x = u - _p2ds[_faces[fi].y].x;
-					BP.y = v - _p2ds[_faces[fi].y].y;
-					CP.x = u - _p2ds[_faces[fi].z].x;
-					CP.y = v - _p2ds[_faces[fi].z].y;
-					if (isP2dInTriangleCU(AB, BC, CA, AP, BP, CP) == (char)0) // TODO
-						continue;
-
-					imageToPoint(_cam, _cameraModel, u, v, p); // TODO
-					normalDotRay = dot3(fNormal, p);
-					if (normalDotRay == 0)
-						continue;
-					depth = -1 * d / normalDotRay;
-					if (!checkDepth(_minD, _maxD, depth))
-						continue;
-					atomicUpdateDepthID(_dIds + loc, depth, fi);
+					const float pv = (float)v - a.y;
+					const float qv = (float)v - b.y;
+					const float rv = (float)v - c.y;
+					float E0 = e0x * pv - e0y * ((float)minu - a.x);
+					float E1 = e1x * qv - e1y * ((float)minu - b.x);
+					float E2 = e2x * rv - e2y * ((float)minu - c.x);
+					float den = den0 * (float)minu + den1 * (float)v + denC;
+					for (int u = minu; u <= maxu; ++u)
+					{
+						const bool inside = (E0 >= 0.f && E1 >= 0.f && E2 >= 0.f) ||
+											(E0 <= 0.f && E1 <= 0.f && E2 <= 0.f);
+						if (inside && den != 0.f)
+						{
+							const float depth = d / den;
+							if (checkDepth(_minD, _maxD, depth) && depth > 0.f)
+								atomicMin(_dIds + v * _w + u, makeDepthKey(depth, fi));
+						}
+						E0 -= e0y;
+						E1 -= e1y;
+						E2 -= e2y;
+						den += den0;
+					}
+				}
+			}
+			else
+			{
+				for (int v = minv; v <= maxv; ++v)
+				{
+					const float pv = (float)v - a.y;
+					const float qv = (float)v - b.y;
+					const float rv = (float)v - c.y;
+					float E0 = e0x * pv - e0y * ((float)minu - a.x);
+					float E1 = e1x * qv - e1y * ((float)minu - b.x);
+					float E2 = e2x * rv - e2y * ((float)minu - c.x);
+					for (int u = minu; u <= maxu; ++u)
+					{
+						const bool inside = (E0 >= 0.f && E1 >= 0.f && E2 >= 0.f) ||
+											(E0 <= 0.f && E1 <= 0.f && E2 <= 0.f);
+						if (inside)
+						{
+							// fisheye: the ray depends non-linearly on the pixel
+							float rx, ry;
+							unprojectRayRegs(cam, (float)u, (float)v, rx, ry);
+							const float den = n.x * rx + n.y * ry + n.z;
+							if (den != 0.f)
+							{
+								const float depth = d / den;
+								if (checkDepth(_minD, _maxD, depth) && depth > 0.f)
+									atomicMin(_dIds + v * _w + u, makeDepthKey(depth, fi));
+							}
+						}
+						E0 -= e0y;
+						E1 -= e1y;
+						E2 -= e2y;
+					}
 				}
 			}
 		}
 	}
 
-	__global__ void dIds2Depth(float *_T, unsigned long long *_dIds, float *_depth, float3 *_fNormals, unsigned int _fn, float _csTh, unsigned int _w, unsigned int _h, unsigned int _step)
+	/// depth / face-id output in one pass over the pixel grid; the camera-space
+	/// normal z is read from the per-face cache instead of being re-transformed
+	/// per pixel, and fIds is produced on the device (no host-side unpack).
+	__global__ void dIds2DepthAndFids(const unsigned long long *__restrict__ _dIds,
+		const float *__restrict__ _fNormalZ, float *__restrict__ _depths, unsigned int *__restrict__ _fIds,
+		float _csTh, unsigned int _fn, int _n)
 	{
-		unsigned int idx = (threadIdx.x + blockDim.x * blockIdx.x) * _step;
-		if (idx >= _w * _h)
-			return;
-		DepthID didTmp;
-		DepthID reset;
-		reset.depth = FLT_MAX;
-		reset.fid = UINT_MAX;
-		for (int ind = idx; ind < idx + _step; ++ind)
+		for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < _n; i += gridDim.x * blockDim.x)
 		{
-			if (ind >= _w * _h)
-				return;
-			didTmp.data = _dIds[ind];
-			bool invalidNormal = didTmp.fid != UINT_MAX && didTmp.fid >= _fn;
-			if (didTmp.fid != UINT_MAX && !invalidNormal)
-				invalidNormal = transformNormalZ(_T, _fNormals[didTmp.fid]) >= _csTh;
-			if (invalidNormal)
-			{
-				didTmp = reset;
-				_dIds[ind] = reset.data;
-			}
-			_depth[ind] = didTmp.depth;
+			const unsigned long long key = _dIds[i];
+			unsigned int fid = (unsigned int)key;
+			float depth = FLT_MAX;
+			if (fid < _fn && _fNormalZ[fid] < _csTh)
+				depth = __uint_as_float((unsigned int)(key >> 32));
+			else
+				fid = UINT_MAX;
+			_depths[i] = depth;
+			if (_fIds != nullptr)
+				_fIds[i] = fid;
 		}
 	}
 
@@ -521,11 +585,23 @@ namespace CUDA_LYJ
 		}
 	}
 
+	static inline unsigned int blockCount(unsigned int _n)
+	{
+		const unsigned int blockSize = 256;
+		unsigned int blocks = (_n + blockSize - 1) / blockSize;
+		if (blocks < 1)
+			blocks = 1;
+		if (blocks > 8192)
+			blocks = 8192; // grid-stride handles the rest
+		return blocks;
+	}
+
 	void ProjectorCU::testDepthAndFidAndCheckCUDA(const Mat34CU &_T, float3 *_p2ds, uint3 *_faces, float3 *_fNormals,
 												  unsigned int _vn, unsigned int _fn, int _w, int _h, float3 *_ctr2ds, float _minD, float _maxD, float _csTh, float _detDTh,
 												  float *_depths, unsigned long long *_dIds, char *_isPVisible, char *_isFVisible,
 												  const CameraCU &_cam, unsigned int *_faceIds, unsigned int _projectFn, bool _useFaceIds,
-												  unsigned int *_pointIds, unsigned int _projectVn, bool _usePointIds, char *_pointMask)
+												  unsigned int *_pointIds, unsigned int _projectVn, bool _usePointIds, char *_pointMask,
+												  float *_fNormalZ, unsigned int *_fIds)
 	{
 		int threadNum = 1024;
 		dim3 block(threadNum, 1);
@@ -543,10 +619,13 @@ namespace CUDA_LYJ
 		}
 		unsigned int stepF = (_projectFn + threadNum * threadNum - 1) / (threadNum * threadNum);
 		cudaMemset(_isFVisible, 0, _fn * sizeof(char));
-		testDepthAndFidCU<<<grid, block>>>(_T.dataDev_, _p2ds, _faces, _fNormals, _isFVisible, _fn, _w, _h, _minD, _maxD, _dIds, _cam.paramsDev_, _cam.cameraModel_, _faceIds, _projectFn, _pointMask, stepF);
+		if (_projectFn > 0)
+			testDepthAndFidCU<<<blockCount(_projectFn), 256>>>(
+				_T.dataDev_, _p2ds, _faces, _fNormals, _isFVisible, _fNormalZ, _fn, _w, _h, _minD, _maxD, _dIds,
+				_cam.paramsDev_, _cam.cameraModel_, _faceIds, _projectFn, _pointMask);
 
-		unsigned int stepI = (_w * _h + threadNum * threadNum - 1) / (threadNum * threadNum);
-		dIds2Depth<<<grid, block>>>(_T.dataDev_, _dIds, _depths, _fNormals, _fn, _csTh, _w, _h, stepI);
+		dIds2DepthAndFids<<<blockCount((unsigned int)(_w * _h)), 256>>>(
+			_dIds, _fNormalZ, _depths, _fIds, _csTh, _fn, _w * _h);
 
 		unsigned int stepV = (_vn + threadNum * threadNum - 1) / (threadNum * threadNum);
 		unsigned int stepSelectedV = (_projectVn + threadNum * threadNum - 1) / (threadNum * threadNum);
